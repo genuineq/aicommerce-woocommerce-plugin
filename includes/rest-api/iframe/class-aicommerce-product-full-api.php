@@ -20,7 +20,9 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 class ProductFullAPI {
     /** Product API cache schema version. */
-    private const CACHE_VERSION = 'v3';
+    private const CACHE_VERSION = 'v4';
+    private const VARIATION_REVISION_OPTION = 'aicommerce_variation_export_revision';
+    private $preview_variation_ids = array();
 
 
     /**
@@ -43,6 +45,21 @@ class ProductFullAPI {
         add_action( 'woocommerce_product_set_stock_status', array( $this, 'clear_stock_status_product_cache' ), 10, 3 );
         add_action( 'woocommerce_variation_set_stock_status', array( $this, 'clear_products_cache' ) );
         add_action( 'woocommerce_variation_set_stock_status', array( $this, 'clear_stock_status_product_cache' ), 10, 3 );
+
+        // A catalog-wide revision lets a paginated reader detect concurrent edits.
+        add_action( 'save_post_product', array( $this, 'mark_variation_export_changed' ) );
+        add_action( 'save_post_product_variation', array( $this, 'mark_variation_export_changed' ) );
+        add_action( 'before_delete_post', array( $this, 'mark_variation_export_changed' ) );
+        add_action( 'save_post_product_variation', array( $this, 'clear_variation_parent_cache' ) );
+        add_action( 'before_delete_post', array( $this, 'clear_variation_parent_cache' ) );
+        add_action( 'added_post_meta', array( $this, 'mark_variation_meta_changed' ), 10, 2 );
+        add_action( 'updated_post_meta', array( $this, 'mark_variation_meta_changed' ), 10, 2 );
+        add_action( 'deleted_post_meta', array( $this, 'mark_variation_meta_changed' ), 10, 2 );
+        // WooCommerce can update stock directly in SQL, bypassing post-meta hooks.
+        add_action( 'woocommerce_product_set_stock', array( $this, 'mark_variation_stock_changed' ) );
+        add_action( 'woocommerce_variation_set_stock', array( $this, 'mark_variation_stock_changed' ) );
+        add_action( 'woocommerce_product_set_stock_status', array( $this, 'mark_variation_export_changed' ) );
+        add_action( 'woocommerce_variation_set_stock_status', array( $this, 'mark_variation_export_changed' ) );
     }
 
     /**
@@ -67,6 +84,22 @@ class ProductFullAPI {
                         'minimum'     => 1,
                         'required'    => true,
                     ),
+                ),
+            )
+        );
+
+        register_rest_route(
+            $namespace,
+            '/products/(?P<id>\d+)/variations',
+            array(
+                'methods'             => 'GET',
+                'callback'            => array( $this, 'get_product_variations' ),
+                'permission_callback' => '__return_true',
+                'args'                => array(
+                    'id'       => array( 'type' => 'integer', 'required' => true, 'minimum' => 1 ),
+                    'limit'    => array( 'type' => 'integer', 'default' => 50, 'minimum' => 1, 'maximum' => 100 ),
+                    'cursor'   => array( 'type' => 'integer', 'default' => 0, 'minimum' => 0 ),
+                    'revision' => array( 'type' => 'string', 'default' => '', 'maxLength' => 64 ),
                 ),
             )
         );
@@ -207,6 +240,71 @@ class ProductFullAPI {
         /** Cache the final single-product response for short repeated lookups. */
         set_transient( $cache_key, $data, 5 * MINUTE_IN_SECONDS );
         return new \WP_REST_Response( $data, 200 );
+    }
+
+    /** Return a bounded page of variation candidates, ordered by ID. */
+    public function get_product_variations( \WP_REST_Request $request ): \WP_REST_Response {
+        $validation = APIValidator::validate_request( $request );
+        if ( ! $validation['valid'] ) {
+            return APIValidator::error_response( $validation );
+        }
+
+        $product_id = absint( $request->get_param( 'id' ) );
+        $limit      = min( 100, max( 1, absint( $request->get_param( 'limit' ) ) ?: 50 ) );
+        $cursor     = absint( $request->get_param( 'cursor' ) );
+        $requested_revision = (string) $request->get_param( 'revision' );
+        $revision = $this->get_variation_export_revision();
+        if ( null === $revision ) {
+            return new \WP_REST_Response( array( 'success' => false, 'code' => 'variation_export_failed', 'message' => __( 'Could not read the catalog revision.', 'aicommerce' ) ), 500 );
+        }
+        if ( ( $cursor > 0 && '' === $requested_revision ) || ( '' !== $requested_revision && $requested_revision !== $revision ) ) {
+            return $this->variation_export_changed_response();
+        }
+
+        $product = wc_get_product( $product_id );
+        if ( ! $product || ! $product->is_type( 'variable' ) || 'publish' !== $product->get_status() ) {
+            return new \WP_REST_Response( array( 'success' => false, 'code' => 'variable_product_not_found', 'message' => __( 'Published variable product not found.', 'aicommerce' ) ), 404 );
+        }
+        if ( ! $product->is_in_stock() ) {
+            return new \WP_REST_Response( array( 'success' => false, 'code' => 'product_out_of_stock', 'message' => __( 'Product is out of stock.', 'aicommerce' ) ), 404 );
+        }
+
+        global $wpdb;
+        // Keyset pagination avoids loading all child IDs or drifting offsets.
+        $ids = $wpdb->get_col( $wpdb->prepare(
+            "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'product_variation' AND post_parent = %d AND post_status = 'publish' AND ID > %d ORDER BY ID ASC LIMIT %d",
+            $product_id,
+            $cursor,
+            $limit + 1
+        ) );
+        if ( '' !== $wpdb->last_error ) {
+            return new \WP_REST_Response( array( 'success' => false, 'code' => 'variation_export_failed', 'message' => __( 'Could not load product variations.', 'aicommerce' ) ), 500 );
+        }
+        $has_more = count( $ids ) > $limit;
+        $ids      = array_map( 'intval', array_slice( $ids, 0, $limit ) );
+        if ( $ids ) {
+            _prime_post_caches( $ids, false, true );
+        }
+        $variations = array();
+        foreach ( $ids as $variation_id ) {
+            $variation = $this->format_variation( $product, $variation_id );
+            if ( null !== $variation ) {
+                $variations[] = $variation;
+            }
+        }
+
+        if ( $revision !== $this->get_variation_export_revision() ) {
+            return $this->variation_export_changed_response();
+        }
+
+        return new \WP_REST_Response( array(
+            'success'             => true,
+            'product_id'          => $product_id,
+            'variations'          => $variations,
+            'variations_complete' => ! $has_more,
+            'next_cursor'         => $has_more ? end( $ids ) : null,
+            'revision'            => $revision,
+        ), 200 );
     }
 
     /**
@@ -367,7 +465,7 @@ class ProductFullAPI {
             $wc_products[ $product_id ] = $product;
 
             if ( $product->is_type( 'variable' ) ) {
-                $var_ids = array_slice( $product->get_children(), 0, 20 );
+                $var_ids = $this->get_preview_variation_ids( (int) $product_id );
                 if ( ! empty( $forced_variation_ids[ $product_id ] ) && is_array( $forced_variation_ids[ $product_id ] ) ) {
                     $var_ids = array_values(
                         array_unique(
@@ -505,7 +603,7 @@ class ProductFullAPI {
         // ── Variations (variable products only) ───────────────────────────────
         $variations_data = array();
         if ( $product->is_type( 'variable' ) ) {
-            $variation_ids = array_slice( $product->get_children(), 0, 20 );
+            $variation_ids = $this->get_preview_variation_ids( (int) $product_id );
             if ( ! empty( $forced_variation_ids ) ) {
                 $variation_ids = array_values(
                     array_unique(
@@ -518,51 +616,10 @@ class ProductFullAPI {
             }
 
             foreach ( $variation_ids as $variation_id ) {
-                $variation = wc_get_product( $variation_id ); // from cache
-                if ( ! $variation || (int) $variation->get_parent_id() !== (int) $product_id || ! $variation->is_purchasable() || ! $variation->is_in_stock() ) {
-                    continue;
+                $variation_data = $this->format_variation( $product, (int) $variation_id );
+                if ( null !== $variation_data ) {
+                    $variations_data[] = $variation_data;
                 }
-
-                $var_attrs = array();
-                foreach ( $variation->get_variation_attributes() as $key => $value ) {
-                    if ( '' !== $value ) {
-                        $var_attrs[ $key ] = $value;
-                    }
-                }
-
-                $var_image_id = $variation->get_image_id();
-                $variations_data[] = array(
-                    'variation_id'   => (int) $variation_id,
-                    'sku'            => $variation->get_sku(),
-                    'price'          => $variation->get_price(),
-                    'regular_price'  => $variation->get_regular_price(),
-                    'sale_price'     => $variation->get_sale_price(),
-                    'on_sale'        => $variation->is_on_sale(),
-                    'stock_status'   => $variation->get_stock_status(),
-                    'stock_quantity' => $variation->get_stock_quantity(),
-                    'manage_stock'   => $variation->get_manage_stock(),
-                    'availability'   => ProductAvailability::build_availability_payload( $product, $variation ),
-                    'weight'         => $variation->get_weight(),
-                    'dimensions'     => array(
-                        'length' => $variation->get_length(),
-                        'width'  => $variation->get_width(),
-                        'height' => $variation->get_height(),
-                    ),
-                    'image'          => array(
-                        'id'    => (int) $var_image_id,
-                        'url'   => $var_image_id
-                            ? ( wp_get_attachment_image_url( $var_image_id, 'full' ) ?: '' )
-                            : '',
-                        'thumb' => $var_image_id
-                            ? ( wp_get_attachment_image_url( $var_image_id, 'woocommerce_thumbnail' ) ?: '' )
-                            : '',
-                    ),
-                    'attributes'     => $var_attrs,
-                    'variation_data' => array_merge(
-                        array( 'variation_id' => (int) $variation_id ),
-                        $var_attrs
-                    ),
-                );
             }
         }
 
@@ -680,6 +737,8 @@ class ProductFullAPI {
 
             // Variations (variable products, max 20)
             'variations'         => $variations_data,
+            // This endpoint currently limits variable products to the first 20 children.
+            'variations_complete' => ! $product->is_type( 'variable' ),
 
             // Public custom meta
             'meta_data'          => $meta_data,
@@ -743,6 +802,130 @@ class ProductFullAPI {
         $value = sanitize_textarea_field( (string) $value );
 
         return strlen( $value ) > 1000 ? substr( $value, 0, 1000 ) : $value;
+    }
+
+    /** Bound the legacy product preview without loading the complete child list. */
+    private function get_preview_variation_ids( int $product_id ): array {
+        if ( ! isset( $this->preview_variation_ids[ $product_id ] ) ) {
+            $this->preview_variation_ids[ $product_id ] = array_map( 'intval', get_posts( array(
+                'post_type'              => 'product_variation',
+                'post_status'            => 'publish',
+                'post_parent'            => $product_id,
+                'posts_per_page'         => 20,
+                'orderby'                => array( 'menu_order' => 'ASC', 'ID' => 'ASC' ),
+                'fields'                 => 'ids',
+                'no_found_rows'          => true,
+                'update_post_meta_cache' => false,
+                'update_post_term_cache' => false,
+            ) ) );
+        }
+        return $this->preview_variation_ids[ $product_id ];
+    }
+
+    /** Format one published, purchasable, in-stock variation. */
+    private function format_variation( \WC_Product $product, int $variation_id ): ?array {
+        $variation = wc_get_product( $variation_id );
+        if ( ! $variation || ! $variation->is_type( 'variation' ) || 'publish' !== $variation->get_status() || (int) $variation->get_parent_id() !== (int) $product->get_id() || ! $variation->is_purchasable() || ! $variation->is_in_stock() || 'instock' !== $variation->get_stock_status() ) {
+            return null;
+        }
+
+        $var_attrs = array();
+        foreach ( $variation->get_variation_attributes() as $key => $value ) {
+            if ( '' !== $value ) {
+                $var_attrs[ $key ] = $value;
+            }
+        }
+
+        $var_image_id = $variation->get_image_id();
+        return array(
+            'variation_id'   => (int) $variation_id,
+            'sku'            => $variation->get_sku(),
+            'price'          => $variation->get_price(),
+            'regular_price'  => $variation->get_regular_price(),
+            'sale_price'     => $variation->get_sale_price(),
+            'on_sale'        => $variation->is_on_sale(),
+            'stock_status'   => $variation->get_stock_status(),
+            'stock_quantity' => $variation->get_stock_quantity(),
+            'manage_stock'   => $variation->get_manage_stock(),
+            'availability'   => ProductAvailability::build_availability_payload( $product, $variation ),
+            'weight'         => $variation->get_weight(),
+            'dimensions'     => array(
+                'length' => $variation->get_length(),
+                'width'  => $variation->get_width(),
+                'height' => $variation->get_height(),
+            ),
+            'image'          => array(
+                'id'    => (int) $var_image_id,
+                'url'   => $var_image_id
+                    ? ( wp_get_attachment_image_url( $var_image_id, 'full' ) ?: '' )
+                    : '',
+                'thumb' => $var_image_id
+                    ? ( wp_get_attachment_image_url( $var_image_id, 'woocommerce_thumbnail' ) ?: '' )
+                    : '',
+            ),
+            'attributes'     => $var_attrs,
+            'variation_data' => array_merge(
+                array( 'variation_id' => (int) $variation_id ),
+                $var_attrs
+            ),
+        );
+    }
+
+    /** Read the revision directly so persistent object caches cannot hide a change. */
+    private function get_variation_export_revision(): ?string {
+        global $wpdb;
+        $revision = $wpdb->get_var( $wpdb->prepare(
+            "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+            self::VARIATION_REVISION_OPTION
+        ) );
+        if ( '' !== $wpdb->last_error ) {
+            return null;
+        }
+        return null === $revision ? '0' : (string) $revision;
+    }
+
+    /** Advance the revision after ordinary WooCommerce product and variation writes. */
+    public function mark_variation_export_changed( int $post_id ): void {
+        if ( ! in_array( get_post_type( $post_id ), array( 'product', 'product_variation' ), true ) ) {
+            return;
+        }
+        global $wpdb;
+        $wpdb->query( $wpdb->prepare(
+            "INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
+            self::VARIATION_REVISION_OPTION,
+            wp_generate_uuid4()
+        ) );
+    }
+
+    /** Post metadata hooks pass the meta ID before the product ID. */
+    public function mark_variation_meta_changed( $meta_id, int $post_id ): void {
+        $this->mark_variation_export_changed( $post_id );
+    }
+
+    /** Stock changes may be persisted without the WordPress post-meta hooks. */
+    public function mark_variation_stock_changed( \WC_Product $product ): void {
+        $this->mark_variation_export_changed( (int) $product->get_id() );
+    }
+
+    /** Invalidate legacy parent previews when a child is saved or deleted. */
+    public function clear_variation_parent_cache( int $post_id ): void {
+        if ( 'product_variation' !== get_post_type( $post_id ) ) {
+            return;
+        }
+        $parent_id = (int) wp_get_post_parent_id( $post_id );
+        if ( $parent_id > 0 ) {
+            unset( $this->preview_variation_ids[ $parent_id ] );
+            $this->clear_single_product_cache( $parent_id );
+            $this->clear_products_cache();
+        }
+    }
+
+    private function variation_export_changed_response(): \WP_REST_Response {
+        return new \WP_REST_Response( array(
+            'success' => false,
+            'code'    => 'variation_export_changed',
+            'message' => __( 'Catalog changed during variation export; restart from the first page.', 'aicommerce' ),
+        ), 409 );
     }
 
     /**
